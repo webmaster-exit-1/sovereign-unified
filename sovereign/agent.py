@@ -48,7 +48,7 @@ from .entropy import (
     GATE_HARD,
     GATE_CRITICAL,
 )
-from .ledger import verify_chain, chain_height, recent_blocks, ensure_genesis
+from .ledger import verify_chain, chain_height, recent_blocks, ensure_genesis, record_anchor
 from .harden import lock_chain, unlock_chain, notary_anchor, status as harden_status
 from .critique import critique_turn
 from .stealth import (
@@ -152,6 +152,10 @@ def start_session(cfg: LLMConfig) -> None:
 
 def end_session() -> None:
     append_memory("system", f"Session ended. {status_block()}", kind="session")
+    try:
+        record_anchor()  # no-op unless SOVEREIGN_ANCHOR_FILE is set
+    except (OSError, ValueError) as exc:
+        print(f"[ledger] anchor not recorded: {exc}", file=sys.stderr)
     shutdown_kernel()
 
 
