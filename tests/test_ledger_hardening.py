@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import multiprocessing
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -23,10 +24,25 @@ from sovereign.ledger import (
 )
 
 
-def _worker(data_dir: str, name: str, count: int) -> None:
-    paths.set_data_dir(data_dir)
-    for i in range(count):
-        append_event("test", f"{name}-{i}")
+REPO_ROOT = Path(__file__).resolve().parent.parent
+_WORKER = (
+    "import sys\n"
+    "from sovereign import paths\n"
+    "from sovereign.ledger import append_event\n"
+    "paths.set_data_dir(sys.argv[1])\n"
+    "for i in range(int(sys.argv[3])):\n"
+    "    append_event('test', f'{sys.argv[2]}-{i}')\n"
+)
+
+
+def _run_workers(data_dir: Path, workers: int, count: int) -> list[int]:
+    """Start writers as separate interpreters (no fork inside a threaded test run)."""
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    procs = [
+        subprocess.Popen([sys.executable, "-c", _WORKER, str(data_dir), str(n), str(count)], env=env)
+        for n in range(workers)
+    ]
+    return [p.wait(timeout=60) for p in procs]
 
 
 class LedgerTestCase(unittest.TestCase):
@@ -171,30 +187,13 @@ class ConcurrentWriteTests(LedgerTestCase):
         self.assertEqual(ledger.chain_height(), 1 + 4 * 30)
 
     def test_processes_keep_the_chain_intact(self):
-        ctx = multiprocessing.get_context("fork")
-        procs = [
-            ctx.Process(target=_worker, args=(str(paths.data_dir()), str(n), 30))
-            for n in range(4)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(60)
-            self.assertEqual(p.exitcode, 0)
+        self.assertEqual(_run_workers(paths.data_dir(), 4, 30), [0, 0, 0, 0])
         ok, message = verify_chain()
         self.assertTrue(ok, message)
         self.assertEqual(ledger.chain_height(), 1 + 4 * 30)
 
     def test_first_writers_create_one_genesis(self):
-        ctx = multiprocessing.get_context("fork")
-        procs = [
-            ctx.Process(target=_worker, args=(str(paths.data_dir()), str(n), 1))
-            for n in range(6)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(60)
+        self.assertEqual(_run_workers(paths.data_dir(), 6, 1), [0] * 6)
         blocks = ledger._read_blocks(strict=True)
         self.assertEqual(sum(1 for b in blocks if b["index"] == 0), 1)
         self.assertTrue(verify_chain()[0])
