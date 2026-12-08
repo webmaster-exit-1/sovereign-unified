@@ -4,13 +4,21 @@ This is the only execution path for `agent` exec blocks and the REPL
 feedback loop.
 
 Sandbox (when use_bubblewrap=True, the default for get_kernel()):
-  - bwrap: host root read-only, workspace writable, --tmpfs /tmp
+  - bwrap: tmpfs root with only /usr, /lib*, /bin, a few /etc files and the
+    Python prefix mounted read-only (no $HOME, no rest of the host unless
+    expose_host_fs=True / SOVEREIGN_SANDBOX_HOST_FS=1); workspace writable,
+    --tmpfs /tmp
   - PID/UTS/IPC namespaces, cgroup if the kernel supports it
   - network namespace off by default (--unshare-net)
   - official SE2 rlimits (1 GB AS, 30s CPU, 256 files, 64 processes)
   - optional seccomp deny-list when pyseccomp is installed
   - Jupyter IPC sockets *inside* the workspace (fixes the official
     kernel_2 bug where `ip=scratch` placed sockets beside the bind mount)
+  - the kernel connection file (it holds the signing key) lives in a private
+    runtime dir outside the workspace and is mounted read-only
+  - timeouts interrupt with a control-channel message, not SIGINT (SIGINT
+    reaches bwrap and kills the kernel); a kernel that is dead or does not
+    answer after an interrupt is restarted (its variables are lost)
 
 Without pyseccomp the kernel still starts; seccomp is skipped and a
 warning is recorded on the profile. Without bwrap, prepare() raises
@@ -97,8 +105,13 @@ class SandboxProfile:
     use_bubblewrap: bool = True
     use_seccomp: bool = True
     allow_network: bool = False
+    # Opt-in: expose the whole host filesystem read-only (old behaviour).
+    expose_host_fs: bool = field(
+        default_factory=lambda: os.environ.get("SOVEREIGN_SANDBOX_HOST_FS") == "1"
+    )
     seccomp_bpf: Path | None = field(default=None, init=False)
     seccomp_enabled: bool = field(default=False, init=False)
+    runtime_dir: Path | None = field(default=None, init=False)
     _owned_workspace: bool = field(default=False, init=False, repr=False)
 
     def prepare(self) -> Path:
@@ -110,6 +123,9 @@ class SandboxProfile:
             self.workspace.mkdir(parents=True, exist_ok=True)
         workspace = Path(self.workspace)
         (workspace / "kernel").mkdir(parents=True, exist_ok=True)
+        if self.runtime_dir is None:
+            # Private (0700) home for the connection file, outside the workspace.
+            self.runtime_dir = Path(tempfile.mkdtemp(prefix="sovereign-kernel-rt-"))
         if self.use_bubblewrap and shutil.which("bwrap") is None:
             self.cleanup()
             raise RuntimeError(
@@ -145,12 +161,21 @@ class SandboxProfile:
             str(workspace),
             "--allow-network",
             "1" if self.allow_network else "0",
+            "--ro-bind",
+            str(Path(__file__).resolve().parent),  # the sovereign package source
         ]
+        if self.runtime_dir is not None:
+            launcher += ["--ro-bind", str(self.runtime_dir)]
+        if self.expose_host_fs:
+            launcher += ["--host-fs", "1"]
         if self.seccomp_bpf is not None:
             launcher += ["--seccomp-bpf", str(self.seccomp_bpf)]
         return [*launcher, "--", *command]
 
     def cleanup(self) -> None:
+        if self.runtime_dir is not None:
+            shutil.rmtree(self.runtime_dir, ignore_errors=True)
+            self.runtime_dir = None
         if self._owned_workspace and self.workspace is not None:
             shutil.rmtree(self.workspace, ignore_errors=True)
             self.workspace = None
@@ -193,12 +218,21 @@ class KernelSession:
         self.manager: _SandboxedKernelManager | None = None
         self.client: Any | None = None
         self._execute_lock = asyncio.Lock()
+        self._started = False
+        self.restarts = 0
+        # Seconds a kernel gets to answer after a timeout interrupt before it
+        # is considered stuck and restarted.
+        self.interrupt_settle = 5.0
 
     async def start(self) -> None:
         if self.manager is not None:
             return
         workspace = self.profile.prepare()
-        connection_file = workspace / ".kernel-connection.json"
+        await self._launch(workspace)
+        self._started = True
+
+    async def _launch(self, workspace: Path) -> None:
+        connection_file = Path(self.profile.runtime_dir or workspace) / "kernel-connection.json"
         manager_kwargs = {
             "profile": self.profile,
             "kernel_name": self.kernel_name,
@@ -214,13 +248,17 @@ class KernelSession:
         try:
             inherited_env = {
                 key: os.environ[key]
-                for key in ("HOME", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
+                for key in ("LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR")
                 if key in os.environ
             }
+            if not self.profile.use_bubblewrap and "HOME" in os.environ:
+                inherited_env["HOME"] = os.environ["HOME"]
             await self.manager.start_kernel(
                 cwd=str(workspace),
                 env={
                     **inherited_env,
+                    # The real $HOME is not mounted in the sandbox.
+                    **({"HOME": str(workspace)} if self.profile.use_bubblewrap else {}),
                     "PATH": os.defpath,
                     "TMPDIR": str(workspace),
                     "JUPYTER_RUNTIME_DIR": str(workspace),
@@ -230,6 +268,10 @@ class KernelSession:
                     "XDG_CACHE_HOME": str(workspace / ".cache"),
                 },
             )
+            # SIGINT would be delivered to bwrap, which exits and takes the
+            # kernel with it. A control-channel message interrupts only the
+            # running cell.
+            self.manager.kernel_spec.interrupt_mode = "message"
             self.client = self.manager.client()
             self.client.start_channels()
             await self.client.wait_for_ready(timeout=self.startup_timeout)
@@ -237,12 +279,40 @@ class KernelSession:
             await self.close()
             raise
 
+    async def is_alive(self) -> bool:
+        return self.manager is not None and await self.manager.is_alive()
+
+    async def _stop_kernel(self) -> None:
+        manager, client = self.manager, self.client
+        self.manager = None
+        self.client = None
+        if client is not None:
+            client.stop_channels()
+        if manager is not None:
+            await manager.shutdown_kernel(now=True)
+
+    async def _restart(self) -> None:
+        """Replace the kernel process, keeping workspace and runtime dir."""
+        await self._stop_kernel()
+        await self._launch(Path(self.profile.workspace))
+        self.restarts += 1
+        warnings.warn(
+            "sandboxed kernel was restarted; variables from earlier cells are gone",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    async def _ensure_alive(self) -> None:
+        if self.manager is None or not await self.manager.is_alive():
+            await self._restart()
+
     async def execute(self, code: str, *, timeout: float = 60.0) -> ExecutionResult:
         if not isinstance(code, str):
             raise TypeError("code must be a string")
-        if self.manager is None or self.client is None:
+        if not self._started:
             raise RuntimeError("kernel session is not started")
         async with self._execute_lock:
+            await self._ensure_alive()
             message_id = self.client.execute(
                 code, stop_on_error=False, allow_stdin=False
             )
@@ -256,6 +326,7 @@ class KernelSession:
             execution_count: int | None = None
             shell_reply: dict[str, Any] | None = None
             idle_seen = False
+            timed_out = False
             try:
                 while shell_reply is None or not idle_seen:
                     remaining = timeout - (time.monotonic() - started)
@@ -320,22 +391,39 @@ class KernelSession:
                     error=error,
                 )
             except TimeoutError:
-                await self.manager.interrupt_kernel()
+                timed_out = True
                 raise
             finally:
                 for task in (shell_task, iopub_task):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(shell_task, iopub_task, return_exceptions=True)
+                if timed_out:
+                    await self._recover_after_timeout()
+
+    async def _recover_after_timeout(self) -> None:
+        """Interrupt the stuck cell; restart the kernel if it does not answer."""
+        try:
+            await self.manager.interrupt_kernel()
+            request_id = self.client.kernel_info()
+            deadline = time.monotonic() + self.interrupt_settle
+            while True:
+                reply = await asyncio.wait_for(
+                    self.client.get_shell_msg(), timeout=max(0.0, deadline - time.monotonic())
+                )
+                if reply.get("parent_header", {}).get("msg_id") == request_id:
+                    return
+        except Exception:
+            try:
+                await self._restart()
+            except Exception:
+                # Leave the session without a kernel; the next execute()
+                # tries to launch again and raises if that fails too.
+                await self._stop_kernel()
 
     async def close(self) -> None:
-        manager, client = self.manager, self.client
-        self.manager = None
-        self.client = None
-        if client is not None:
-            client.stop_channels()
-        if manager is not None:
-            await manager.shutdown_kernel(now=True)
+        self._started = False
+        await self._stop_kernel()
         self.profile.cleanup()
 
     async def __aenter__(self) -> KernelSession:
@@ -378,7 +466,7 @@ def get_kernel() -> "SyncKernel":
     """Lazy singleton — one sandboxed kernel process per runtime."""
     global _session
     with _session_lock:
-        if _session is None:
+        if _session is None or not _session._started:
             async def _start() -> KernelSession:
                 session = KernelSession(SandboxProfile(use_bubblewrap=True, use_seccomp=True))
                 await session.start()
@@ -397,7 +485,11 @@ class SyncKernel:
         self.session = session
 
     def execute_code(self, code: str, timeout: int = 10) -> dict[str, Any]:
-        result = run_coroutine(self.session.execute(code, timeout=float(timeout)), timeout=timeout + 5)
+        # Extra headroom: a dead kernel is restarted before the cell runs.
+        result = run_coroutine(
+            self.session.execute(code, timeout=float(timeout)),
+            timeout=timeout + 5 + self.session.startup_timeout,
+        )
         result_text = None
         for output in result.outputs:
             if output.get("output_type") == "execute_result":

@@ -8,15 +8,24 @@ No cloud dependency. All data stays on disk next to the engine.
 
 from __future__ import annotations
 
+import copy
 import json
+import os
+import sys
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from .goals import Goal, goal_to_state_record, normalize_goal
 
-from .ledger import ensure_genesis, seal_memory_entry
+from .ledger import append_event, chain_height, ensure_genesis, recent_blocks, seal_memory_entry, verify_chain
 from . import paths
+
+
+class StateCorruptError(RuntimeError):
+    """state.json exists but cannot be read, and cannot be rebuilt safely."""
+
 
 def set_data_dir(path):
     """Retarget memory and ledger files. See sovereign.paths.set_data_dir."""
@@ -59,22 +68,102 @@ DEFAULT_STATE = {
 }
 
 
+# Ledger event kinds that carry the resulting entropy in their metadata.
+_ENTROPY_KINDS = {
+    "deviation": lambda meta: meta.get("entropy"),
+    "self_heal": lambda meta: meta.get("entropy_after"),
+    "absolution": lambda meta: 0.0,
+}
+
+
+def _entropy_from_ledger() -> float:
+    """Latest entropy recorded in a verified ledger. Raises if unavailable."""
+    if chain_height() == 0:
+        raise StateCorruptError("there is no ledger to rebuild entropy from")
+    ok, message = verify_chain()
+    if not ok:
+        raise StateCorruptError(f"the ledger does not verify ({message})")
+    for block in reversed(recent_blocks(chain_height())):
+        payload = block.get("payload") or {}
+        read = _ENTROPY_KINDS.get(payload.get("kind"))
+        if read is None:
+            continue
+        value = read(payload.get("meta") or {})
+        if value is not None:
+            return float(value)
+    return 0.0
+
+
+def _recover_state(reason: str) -> dict[str, Any]:
+    """
+    Replace an unreadable state.json. Entropy is rebuilt from the sealed
+    deviation / self-heal / absolution events; goals, metrics and the
+    confession list are NOT recoverable and restart from defaults. The
+    damaged file is kept next to it as state.json.corrupt-<time>.
+    """
+    path = paths.state_file()
+    try:
+        entropy = _entropy_from_ledger()
+    except StateCorruptError as exc:
+        raise StateCorruptError(
+            f"{path} is unreadable ({reason}) and entropy cannot be rebuilt: {exc}. "
+            "Restore state.json from a backup, or move it aside to start fresh "
+            "(entropy then resets to 0)."
+        ) from exc
+    backup = path.with_name(f"{path.name}.corrupt-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
+    os.replace(path, backup)
+    state = copy.deepcopy(DEFAULT_STATE)
+    state["entropy"] = entropy
+    save_state(state)
+    print(
+        f"[memory] {path.name} was unreadable ({reason}); entropy rebuilt from the "
+        f"ledger ({entropy:.2f}). Goals and metrics were reset. Damaged file kept as {backup.name}.",
+        file=sys.stderr,
+    )
+    append_event(
+        "state_recovery",
+        f"state.json unreadable ({reason}); entropy rebuilt from ledger as {entropy:.3f}.",
+        meta={"entropy": entropy, "backup": backup.name},
+    )
+    return state
+
+
 def load_state() -> dict[str, Any]:
     _ensure_dir()
     if not paths.state_file().exists():
-        save_state(DEFAULT_STATE)
-        return dict(DEFAULT_STATE)
+        state = copy.deepcopy(DEFAULT_STATE)
+        save_state(state)
+        return state
     try:
         with open(paths.state_file(), "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return dict(DEFAULT_STATE)
+            state = json.load(f)
+    except OSError as exc:
+        raise StateCorruptError(f"cannot read {paths.state_file()}: {exc}") from exc
+    except ValueError as exc:  # JSONDecodeError / UnicodeDecodeError
+        return _recover_state(f"invalid JSON: {exc}")
+    if not isinstance(state, dict):
+        return _recover_state("top level is not a JSON object")
+    return state
 
 
 def save_state(state: dict[str, Any]) -> None:
+    """Write state.json atomically (temp file + rename in the same directory)."""
     _ensure_dir()
-    with open(paths.state_file(), "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="state.json.", suffix=".tmp", dir=paths.data_dir()
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, paths.state_file())
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -105,16 +194,16 @@ def append_memory(
         "content": content,
         "meta": meta or {},
     }
-    with open(paths.memory_file(), "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    # Immutable seal — append-only chain
+    # Seal first so the stored record can name its block. If sealing fails
+    # the memory write still happens and the failure is recorded on it.
     try:
         block = seal_memory_entry(role, content, kind=kind, meta={"id": entry_id, **(meta or {})})
         record["block_hash"] = block["hash"]
         record["block_index"] = block["index"]
     except Exception as e:
-        # Memory write already succeeded; log seal failure but do not erase memory
         record["block_seal_error"] = str(e)
+    with open(paths.memory_file(), "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return entry_id
 
 
